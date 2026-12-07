@@ -61,6 +61,7 @@ flags.DEFINE_bool('mapless', False, 'Train with no map: run-frame odometry, fron
 flags.DEFINE_list('arena_bounds', None, 'Mapless: xmin,ymin,xmax,ymax in the run frame, in metres. Required.')
 flags.DEFINE_enum('goal_mode', 'frontier', ['frontier', 'ab'], 'Mapless: frontier sampler, or end/start (session).')
 flags.DEFINE_string('session_path', None, 'Mapless ab: session.json from deploy/spot_session.py (tag, start, end).')
+flags.DEFINE_float('fence_radius', 3.0, 'Mapless ab: metres Spot may stray from the path walked at setup.')
 flags.DEFINE_enum('goal_rule', 'value', ['value', 'nearest'], 'Mapless: frontier cell with the highest V, or nearest.')
 flags.DEFINE_float('p_revisit', 0.3, 'Mapless: probability of a goal at a visited cell instead of the frontier.')
 flags.DEFINE_integer('stuck_window', 30, 'Mapless: steps over which the robot must move stuck_dist.')
@@ -276,6 +277,8 @@ def train_online(config):
     )
     if ab and env.frame is None:
         env.frame = tag_frame(env.client, session)
+    if ab and session.get('path'):  # sessions from before the path was recorded run unfenced
+        env.fence = (session['path'], FLAGS.fence_radius)
     # Mapless episodes have no task: one name keeps `episode_metrics` working per task as before.
     # In ab mode the goal's name is the task, so evaluation/* is per direction.
     tasks = [dict(task_name='mapless')] if FLAGS.mapless else env.task_infos
@@ -312,6 +315,27 @@ def train_online(config):
     def mapless_metrics():
         return online.summary(sampler.stats(), sampler.coverage())
 
+    grid = None  # --agent.grid_target: shortest paths over the buffer's transitions, rebuilt at every save
+
+    def rebuild_grid():
+        nonlocal grid
+        from agents.sharsa_geodesic import build_transition_grid
+
+        with buffer_lock:
+            xy = buffer['observations'][: buffer.size, :2].copy()
+            next_xy = buffer['next_observations'][: buffer.size, :2].copy()
+        grid = build_transition_grid(xy, next_xy, config['grid_res'])  # one assignment: the learner sees old or new
+        print(f'grid: {len(grid[0])} visited cells', flush=True)
+
+    def sample_batch(idxs):
+        batch = gc_dataset.sample(config['batch_size'], idxs=idxs)
+        if config.get('grid_target'):
+            from agents.sharsa_geodesic import grid_lookup
+
+            obs, goals = batch['observations'][:, :2], batch['high_value_goals'][:, :2]
+            batch['high_value_grid_dist'] = grid_lookup(grid, obs, goals)
+        return batch
+
     def learn(agent):
         """The learner thread: sample and update, never past `allowed`. The actor reads only `published`."""
         nonlocal published, latest
@@ -324,7 +348,7 @@ def train_online(config):
                         continue
                 with buffer_lock:
                     idxs = np.random.randint(gc_dataset.size, size=config['batch_size'])
-                    batch = gc_dataset.sample(config['batch_size'], idxs=idxs)
+                    batch = sample_batch(idxs)
                 update_start = time.perf_counter()
                 agent, update_info = jax.block_until_ready(agent.update(batch))
                 online.on_update(None if n == start else 1000 * (time.perf_counter() - update_start))  # compile
@@ -383,6 +407,8 @@ def train_online(config):
                 with buffer_lock:
                     buffer['terminals'][buffer.size - 1] = 1.0
             return
+        if info.get('fenced'):  # the fence scaled the command down: store what was executed
+            action = [info['action_x'], info['action_y'], info['action_w']]
         with buffer_lock:
             buffer.add_transition(make_transition(ob, action, next_ob, terminal))
 
@@ -538,6 +564,10 @@ def train_online(config):
         # -- agent ----------------------------------------------------------------------------
         gc_dataset = dataset_class(buffer, config)
         gc_dataset.rebuild_boundaries()
+        if config.get('grid_target'):
+            if config['grid_steps_per_m'] is None:  # the fewest steps a metre can take: straight ahead at the cap
+                config['grid_steps_per_m'] = FLAGS.control_hz / float(FLAGS.vel_limits[0])
+            rebuild_grid()
         agent = agent_class.create(FLAGS.seed, gc_dataset.sample(1, idxs=np.array([0])), config)
         # A pose jump during mapless warmup aborts before any agent exists, so there is nothing to restore.
         if FLAGS.restore_path is not None and (
@@ -560,9 +590,16 @@ def train_online(config):
         if FLAGS.mapless and walker is not None and FLAGS.restore_path and stopped:
             rows = []
             for path in stopped:
-                with open(path) as f:
-                    rows += [r for r in csv.DictReader(f) if r['jump'] != 'True']
-            rows.sort(key=lambda r: int(r['step']))
+                with open(path, errors='replace') as f:  # a power cut mid-write leaves NUL bytes at the tail
+                    for r in csv.DictReader(line.replace('\0', '') for line in f):
+                        try:  # an unquoted comma in `error` shifts a row by one, so `step` is its last field
+                            step = int(float((r.get(None) or [r['step']])[-1]))
+                            float(r['x']), float(r['y'])
+                        except (TypeError, ValueError, KeyError):
+                            continue  # a row the power cut truncated
+                        if r['jump'] != 'True':
+                            rows.append(dict(r, step=step))
+            rows.sort(key=lambda r: r['step'])
             if rows:
                 target = np.array([float(rows[-1]['x']), float(rows[-1]['y'])], np.float32)
                 ob, info = env.reset(options=dict(goal=target))
@@ -640,7 +677,7 @@ def train_online(config):
                 for _ in range(FLAGS.updates_per_step):
                     idxs = np.random.randint(gc_dataset.size, size=config['batch_size'])
                     update_start = time.perf_counter()
-                    agent, update_info = agent.update(gc_dataset.sample(config['batch_size'], idxs=idxs))
+                    agent, update_info = agent.update(sample_batch(idxs))
                     if FLAGS.mapless:
                         jax.block_until_ready((agent, update_info))
                         online.on_update(None if first_update else 1000 * (time.perf_counter() - update_start))
@@ -683,6 +720,8 @@ def train_online(config):
                 buffer.save(os.path.join(FLAGS.save_dir, f'buffer_{env_step}.npz'))
                 if FLAGS.mapless:
                     save_sampler(env_step)
+                if config.get('grid_target'):  # Spot already stands for the saves
+                    rebuild_grid()
         if FLAGS.async_updates:
             # Spot stands while the learner pays its update debt, so every arm ends with updates_per_step updates
             # per env step after warmup, however slow its update is. Ctrl+C here saves; a resume finishes the drain.
@@ -796,10 +835,25 @@ def main(_):
     example_batch = train_dataset.sample(1)
 
     agent_class = agents[config['agent_name']]
+    grid_kwargs = {}
+    if config.get('geo_grid'):
+        from agents.sharsa_geodesic import build_grid_distance
+        d = train_dataset.dataset
+        xy = d['observations'][:, :2]
+        next_xy = d['next_observations'][:, :2] if 'next_observations' in d else np.roll(xy, -1, axis=0)  # compact OGBench data
+        table, meta, step = build_grid_distance(xy, next_xy, config['grid_res'])
+        if config['kappa_grid'] is None:  # 2x the most V can change per step, divided by the typical step length
+            config['kappa_grid'] = 2.0 * (1.0 if config['gc_negative'] else 1.0 - config['discount']) / step
+        if config['grid_steps_per_m'] is None:
+            config['grid_steps_per_m'] = 1.0 / step
+        print(f'geo_grid: {meta[3]}x{meta[4]} cells, {int(((table < 1e4).sum(1) > 1).sum())} free, '
+              f'median step {step:.4f}, kappa_grid {config["kappa_grid"]:.5f}', flush=True)
+        grid_kwargs['grid'] = (table, meta)
     agent = agent_class.create(
         FLAGS.seed,
         example_batch,
         config,
+        **grid_kwargs,
     )
 
     # Restore agent.

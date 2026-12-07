@@ -241,7 +241,29 @@ class SHARSAAgent(flax.struct.PyTreeNode):
         else:
             fk_contrib = 0.0
 
-        loss = high_value_loss + high_critic_loss + high_actor_loss + low_actor_loss + phy_contrib + fk_contrib
+        # Shortest-path target, as sharsa_geodesic's grid_target: fit V(s, g) to the discounted step count of the
+        # shortest path from s to g. main.py's online loop puts that path's length in the batch.
+        if self.config['grid_target']:
+            v = self.network.select('high_value')(batch['observations'], batch['high_value_goals'], params=grad_params)
+            if self.config['value_loss_type'] == 'bce':
+                v = jax.nn.sigmoid(v)
+            grid_dist = batch['high_value_grid_dist']
+            n = grid_dist * self.config['grid_steps_per_m']
+            gamma = self.config['discount']
+            target = -(1 - gamma**n) / (1 - gamma) if self.config['gc_negative'] else gamma**n
+            reachable = grid_dist < 1e4
+            loss_grid = jnp.where(reachable, jnp.square(v - target), 0.0).mean()
+            grid_contrib = self.config['w_grid'] * loss_grid
+            info['grid/loss_grid'] = loss_grid
+            info['grid/grid_contrib'] = grid_contrib
+            info['grid/reachable_frac'] = reachable.mean()
+        else:
+            grid_contrib = 0.0
+
+        loss = (
+            high_value_loss + high_critic_loss + high_actor_loss + low_actor_loss + phy_contrib + fk_contrib
+            + grid_contrib
+        )
         return loss, info
 
     def target_update(self, network, module_name):
@@ -431,6 +453,12 @@ def get_config():
             enable_viscous_metric=True,
             use_metric_only=False,
             fk_speed_source='constant',  # 'constant' | 'observation' (Spot: measured body speed)
+
+            # Shortest-path target on the visited grid (online only: main.py:train_online builds the grid).
+            grid_target=False,
+            w_grid=1.0,
+            grid_res=0.25,  # cell size in metres
+            grid_steps_per_m=ml_collections.config_dict.placeholder(float),  # None: control_hz / forward limit
         )
     )
     return config

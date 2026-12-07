@@ -1,4 +1,4 @@
-"""Guided one-command Spot session (spec section 11): tag, end, start, then the six arms, detached.
+"""Guided one-command Spot session (spec section 11): tag, end, start, then the seven arms, detached.
 
 `python main.py` with no arguments runs `main()`; `python main.py --spot_sim` runs it against the sim.
 The session connects without the lease, so the operator drives with the tablet during setup. Poses
@@ -18,20 +18,25 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import zipfile
 
 import numpy as np
 
-from envs.spot_mapless import RunFrame, wait_for_link
+from envs.spot_mapless import RunFrame, _is_link_loss, wait_for_link
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ARMS = ('phys', 'sharsa', 'dual', 'geo', 'ntfields', 'ipp')
+ARMS = ('phys_grid', 'phys', 'sharsa', 'dual', 'geo', 'ntfields', 'ipp')
 ARM_FLAGS = {
     'sharsa': ['--agent=agents/sharsa.py'],
     'dual': [
         '--agent=agents/sharsa_dual.py', '--agent.rep_type=bilinear', '--agent.goalrep_dim=256',
         '--agent.rep_expectile=0.9', '--agent.rep_w=1.0',
+    ],
+    'phys_grid': [
+        '--agent=agents/sharsa.py', '--agent.w_fk=1.0', '--agent.viscous_scale=0.01', '--agent.num_walks=10',
+        '--agent.fk_kappa=15.0', '--agent.grid_target=True',
     ],
     'phys': [
         '--agent=agents/sharsa.py', '--agent.w_fk=1.0', '--agent.viscous_scale=0.01', '--agent.num_walks=10',
@@ -343,11 +348,29 @@ def launch_runner(root):
     return proc.pid
 
 
-def _ask_pose(prompt, client, input_fn, default):
-    """Robot: the vision pose when the operator presses Enter. Sim: Enter, or 'x,y[,yaw]' in the grid."""
+def _ask_pose(prompt, client, input_fn, default, path=None, period=0.2):
+    """Robot: the vision pose when the operator presses Enter. Sim: Enter, or 'x,y[,yaw]' in the grid.
+
+    On the robot, `path` (a list) also gets the (x, y) poses sampled every `period` s while waiting.
+    """
     if default is None:
+        done = threading.Event()
+
+        def sample():
+            while not done.wait(period):
+                s = client.get_state()
+                path.append((s['x'], s['y']))
+
+        sampler = threading.Thread(target=sample, daemon=True)
+        if path is not None:
+            sampler.start()
         input_fn(prompt)
+        done.set()
+        if path is not None:
+            sampler.join()
         s = client.get_state()
+        if path is not None:
+            path.append((s['x'], s['y']))
         return s['x'], s['y'], s['yaw']
     text = input_fn(f'{prompt} [sim: Enter for {default[:2]}, or type x,y]').strip()
     if not text:
@@ -404,22 +427,29 @@ def run_session(root, hostname, make_client, input_fn=input, print_fn=print, lau
     print_fn(f'Tag {tag_id} found.')
 
     if session is None:
+        walked = []  # vision-frame xy along both legs: the runs are fenced to within --fence_radius of it
         end = frame.to_run(*_ask_pose('Walk Spot to the END point, then press Enter.', client, input_fn,
-                                      SIM_END if sim else None))
+                                      SIM_END if sim else None, walked))
         start = frame.to_run(*_ask_pose('Walk Spot back to the START (near the tag), then press Enter.', client,
-                                        input_fn, SIM_START if sim else None))
+                                        input_fn, SIM_START if sim else None, walked))
+        line = [frame.to_run(x, y, 0.0)[:2] for x, y in walked] or [end[:2], start[:2]]  # sim: the end-start line
+        thinned = [list(map(float, line[0]))]
+        for q in line[1:]:  # standing still adds nothing: keep points 0.1 m apart
+            if math.hypot(q[0] - thinned[-1][0], q[1] - thinned[-1][1]) >= 0.1:
+                thinned.append(list(map(float, q)))
         walk = walk_checkpoint(root)  # recorded once: every launch of this session uses the same warm start
         session = dict(
             tag_id=tag_id,
             end_tag=list(end),
             start_tag=list(start),
+            path=thinned,
             created=datetime.datetime.now().isoformat(timespec='seconds'),
             hostname=hostname,
             arms=list(ARMS),
             runs={arm: dict(status='pending', run_dirs=[]) for arm in ARMS},
             warm_start=None if walk is None else os.path.join(walk[0], f'params_{walk[1]}.pkl'),
         )
-        print_fn(f'Saved in the tag frame: end {end[:2]}, start {start[:2]}')
+        print_fn(f'Saved in the tag frame: end {end[:2]}, start {start[:2]}, walked path of {len(thinned)} points')
         if math.hypot(end[0] - start[0], end[1] - start[1]) < 1.0:  # twice the default goal_tol
             print_fn('WARNING: end and start are under 1 m apart, so one step can reach both goals.')
     else:
@@ -455,11 +485,22 @@ def main(sim=False):
         def make_client():
             from deploy.spot_client import SpotClient
 
-            client = SpotClient(hostname, pose_source='vision')
-            client.connect()  # no lease: the operator drives with the tablet during setup
-            return client
+            while True:
+                client = SpotClient(hostname, pose_source='vision')
+                try:
+                    client.connect()  # no lease: the operator drives with the tablet during setup
+                    return client
+                except Exception as exc:  # noqa: BLE001 - only a dropped link is retried
+                    if type(exc).__name__ == 'UnimplementedError':  # Spot still booting: auth is not up yet
+                        print('Spot is still booting: connecting again in 2 s', flush=True)
+                        time.sleep(2.0)
+                        continue
+                    if not _is_link_loss(exc):
+                        raise
+                    print(f'Spot unreachable ({type(exc).__name__}): waiting for the link, then connecting again')
+                    wait_for_link(hostname)
 
-    print('Spot session: face the AprilTag, mark the END, mark the START, then the six arms run on their own.')
+    print('Spot session: face the AprilTag, mark the END, mark the START, then the seven arms run on their own.')
     run_session(os.path.abspath(root), hostname, make_client, sim=sim, pretrain_fn=pretrain_walk)
 
 

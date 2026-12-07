@@ -237,6 +237,39 @@ def test_reached_terminates_inside_goal_tol():
     assert info['distance_to_goal'] <= 0.5
 
 
+def test_fence_velocity_scales_only_outward_motion_near_the_path_edge():
+    from envs.spot_mapless import fence_velocity
+
+    path = [(0.0, 0.0), (4.0, 0.0)]
+    assert fence_velocity(2.0, 1.0, 0.0, 0.0, 0.6, path, 5.0) == (0.0, 0.6, False)  # far inside: untouched
+    assert fence_velocity(2.0, 5.0, 0.0, 0.6, 0.0, path, 5.0) == (0.6, 0.0, False)  # tangent at the edge: untouched
+    assert fence_velocity(2.0, 5.0, 0.0, 0.0, -0.4, path, 5.0) == (0.0, -0.4, False)  # inward: untouched
+    vx, vy, fenced = fence_velocity(2.0, 5.0, 0.0, 0.3, 0.4, path, 5.0)  # outward at the edge: stopped
+    assert fenced and (vx, vy) == (0.0, 0.0)
+    vx, vy, fenced = fence_velocity(2.0, 4.8, 0.0, 0.3, 0.4, path, 5.0)  # 0.2 m left: outward speed capped at 0.2
+    assert fenced and math.isclose(vy, 0.2) and math.isclose(vx, 0.15)
+    # facing +y, body forward is world +y; past the far end the nearest point is the endpoint (4, 0)
+    vx, _, fenced = fence_velocity(4.0, 4.9, math.pi / 2, 0.6, 0.0, path, 5.0)
+    assert fenced and math.isclose(vx, 0.1)
+    assert fence_velocity(9.5, 0.0, 0.0, 0.6, 0.0, path, 5.0)[2]
+
+
+def test_fenced_env_never_leaves_the_radius_and_reports_the_executed_action():
+    env, _ = _mapless_env()
+    env.fence = ([(0.0, 0.0), (1.0, 0.0)], 2.0)
+    env.reset(options={'goal': np.array([0.0, 50.0])})
+    worst, fenced = 0.0, []
+    for _ in range(200):
+        _, _, terminated, truncated, info = env.step(np.array([0.0, 1.0, 0.0]))  # strafe straight away from the path
+        worst = max(worst, abs(info['y']))
+        fenced.append(info['fenced'])
+        if info['fenced']:  # the stored action is the executed command, not the requested 1.0
+            assert np.isclose(info['action_y'], info['commanded_vy'] / env.client.vel_limits[1], atol=1e-6)
+        if terminated or truncated:
+            env.reset(options={'goal': np.array([0.0, 50.0])})
+    assert any(fenced) and 1.8 < worst <= 2.05 and info['commanded_vy'] < 0.05
+
+
 def test_timeout_truncates_at_max_episode_steps():
     env, _ = _mapless_env(max_episode_steps=10)
     env.reset(options={'goal': np.array([50.0, 0.0])})
@@ -582,6 +615,21 @@ def test_mapless_train_online_runs_in_sim(tmp_path):
         header = next(csv.DictReader(f))
     assert 'evaluation/overall_success' in header and set(ONLINE_METRIC_KEYS) <= set(header)
     assert os.path.exists(os.path.join(run, 'warmup.csv'))
+
+
+def test_phys_grid_trains_online_in_sim(tmp_path):
+    import csv
+
+    from deploy.spot_session import ARM_FLAGS
+
+    agent, *overrides = ARM_FLAGS['phys_grid']
+    assert agent == '--agent=agents/sharsa.py'  # main.py's default, and --agent= cannot follow _main's --agent.x
+    r = _main(tmp_path, '--start_pose=1,1,0', '--online_steps=300', '--async_updates=True', *overrides)
+    assert r.stdout.count('grid: ') == 3  # built after warmup (step 100), rebuilt at the saves at 200 and 300
+    with open(os.path.join(_run_dir(tmp_path, 300), 'train.csv')) as f:
+        rows = [row for row in csv.DictReader(f) if row.get('training/grid/loss_grid')]
+    assert rows and float(rows[-1]['training/grid/reachable_frac']) > 0.5
+    assert float(rows[-1]['training/fk/fk_loss']) >= 0
 
 
 def test_resume_restores_sampler(tmp_path):
@@ -1031,7 +1079,8 @@ def test_session_retries_tag_saves_tag_frame_poses_and_queues_arms(tmp_path):
     assert np.allclose(saved['end_tag'][:2], (3.0, 0.0), atol=1e-9)
     assert np.allclose(saved['start_tag'][:2], (0.5, 0.0), atol=1e-9)
     assert saved['tag_id'] == 7 and saved['tag_pose'] == [2.0, 1.0, math.pi / 2] and session['arms'] == list(ARMS)
-    assert launched == [str(tmp_path)] and list(ARMS) == ['phys', 'sharsa', 'dual', 'geo', 'ntfields', 'ipp']
+    assert np.allclose(saved['path'], [(3.0, 0.0), (0.5, 0.0)], atol=1e-9)  # the poses sampled on the walk, tag frame
+    assert launched == [str(tmp_path)] and list(ARMS) == ['phys_grid', 'phys', 'sharsa', 'dual', 'geo', 'ntfields', 'ipp']
 
 
 def _write_checkpoint(run_dir, step, params=True):

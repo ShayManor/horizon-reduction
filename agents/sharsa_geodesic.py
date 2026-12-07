@@ -13,12 +13,104 @@ from agents.fk_loss import stochastic_fk_loss
 from agents._fk_wiring import FKAgentProxy, make_fk_batch
 
 
+def build_grid_distance(xy, next_xy, res):
+    """All-pairs shortest-path distance on the xy cells the dataset visits.
+
+    Visited cells are free, every other cell is a wall. Paths are 8-connected and never cut a corner
+    between two walls. Returns `(table, meta, step)`: `table[i, j]` is the distance between flat cell
+    indices (1e4 where unreachable), `meta = (xmin, ymin, res, nx, ny)`, and `step` is the median
+    per-transition xy displacement, which calibrates `kappa_grid`.
+    """
+    import numpy as np
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import shortest_path
+
+    xmin, ymin = (float(v) - res for v in xy.min(axis=0))
+    ix = np.floor((xy[:, 0] - xmin) / res).astype(int)
+    iy = np.floor((xy[:, 1] - ymin) / res).astype(int)
+    nx, ny = ix.max() + 2, iy.max() + 2
+    free = np.zeros((nx, ny), bool)
+    free[ix, iy] = True
+    rows, cols, w = [], [], []
+    for dx, dy in ((1, 0), (0, 1), (1, 1), (1, -1)):
+        a = free[max(0, -dx):nx - max(0, dx), max(0, -dy):ny - max(0, dy)]
+        b = free[max(0, dx):nx - max(0, -dx), max(0, dy):ny - max(0, -dy)]
+        ok = a & b
+        if dx and dy:  # no corner cutting: both orthogonal neighbours must be free too
+            ok &= free[max(0, -dx):nx - max(0, dx), max(0, dy):ny - max(0, -dy)]
+            ok &= free[max(0, dx):nx - max(0, -dx), max(0, -dy):ny - max(0, dy)]
+        ai, aj = np.nonzero(ok)
+        ai, aj = ai + max(0, -dx), aj + max(0, -dy)
+        rows.append(ai * ny + aj)
+        cols.append((ai + dx) * ny + aj + dy)
+        w.append(np.full(len(ai), res * (2 ** 0.5 if dx and dy else 1.0)))
+    n = nx * ny
+    graph = coo_matrix((np.concatenate(w), (np.concatenate(rows), np.concatenate(cols))), shape=(n, n)).tocsr()
+    table = shortest_path(graph, directed=False)
+    table = np.where(np.isfinite(table), table, 1e4).astype(np.float32)
+    step = float(np.median(np.linalg.norm(next_xy - xy, axis=-1)))
+    return table, (xmin, ymin, float(res), int(nx), int(ny)), step
+
+
+def build_transition_grid(xy, next_xy, res):
+    """Shortest-path distance between visited xy cells, over edges the transitions themselves made.
+
+    Two cells are joined only if a transition went from one to the other, so a path never crosses an obstacle
+    that two visited cells happen to flank. The table covers visited cells only (V x V, 1e4 where unreachable),
+    which keeps it small however far odometry wanders. Returns `(table, index, meta)`: `index` maps a flat cell
+    of the `meta = (xmin, ymin, res, nx, ny)` grid to its table row, or -1. Read it with `grid_lookup`.
+    """
+    import numpy as np
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import shortest_path
+
+    xmin, ymin = (float(v) for v in np.minimum(xy.min(axis=0), next_xy.min(axis=0)))
+    ax, ay = np.floor((xy[:, 0] - xmin) / res).astype(int), np.floor((xy[:, 1] - ymin) / res).astype(int)
+    bx, by = np.floor((next_xy[:, 0] - xmin) / res).astype(int), np.floor((next_xy[:, 1] - ymin) / res).astype(int)
+    nx, ny = int(max(ax.max(), bx.max())) + 1, int(max(ay.max(), by.max())) + 1
+    a, b = ax * ny + ay, bx * ny + by
+    cells = np.unique(np.concatenate([a, b]))
+    index = np.full(nx * ny, -1, np.int64)
+    index[cells] = np.arange(len(cells))
+    pairs = np.unique(np.stack([index[a], index[b]], axis=1)[a != b], axis=0)  # duplicates would sum in the csr
+    ca, cb = pairs[:, 0], pairs[:, 1]
+    w = res * np.hypot(cells[ca] // ny - cells[cb] // ny, cells[ca] % ny - cells[cb] % ny)
+    graph = coo_matrix((w, (ca, cb)), shape=(len(cells), len(cells))).tocsr()
+    table = shortest_path(graph, directed=False)
+    table = np.where(np.isfinite(table), table, 1e4).astype(np.float32)
+    return table, index, (xmin, ymin, float(res), nx, ny)
+
+
+def grid_lookup(grid, xy_a, xy_b):
+    """Distances from `build_transition_grid` between paired xy rows; 1e4 for a cell the table does not hold."""
+    import numpy as np
+
+    table, index, (xmin, ymin, res, nx, ny) = grid
+
+    def row(xy):
+        ix, iy = np.floor((xy[:, 0] - xmin) / res).astype(int), np.floor((xy[:, 1] - ymin) / res).astype(int)
+        inside = (ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny)
+        return np.where(inside, index[np.where(inside, ix * ny + iy, 0)], -1)
+
+    ra, rb = row(xy_a), row(xy_b)
+    known = (ra >= 0) & (rb >= 0)
+    return np.where(known, table[np.maximum(ra, 0), np.maximum(rb, 0)], np.float32(1e4)).astype(np.float32)
+
+
 class SHARSAGeodesicAgent(flax.struct.PyTreeNode):
     """SHARSA + Geodesic HJB regularization agent."""
 
     rng: Any
     network: Any
     config: Any = nonpytree_field()
+    grid: Any = None  # (N, N) shortest-path table from `build_grid_distance`, or None
+    grid_meta: Any = nonpytree_field(default=None)  # (xmin, ymin, res, nx, ny)
+
+    def _grid_cell(self, xy):
+        xmin, ymin, res, nx, ny = self.grid_meta
+        ix = jnp.clip(jnp.floor((xy[..., 0] - xmin) / res).astype(jnp.int32), 0, nx - 1)
+        iy = jnp.clip(jnp.floor((xy[..., 1] - ymin) / res).astype(jnp.int32), 0, ny - 1)
+        return ix * ny + iy
 
     @staticmethod
     def bce_loss(pred_logit, target):
@@ -299,6 +391,26 @@ class SHARSAGeodesicAgent(flax.struct.PyTreeNode):
         violation_mag = jnp.abs(jnp.minimum(0.0, hjb_residual))  # 0 where satisfied
         violation_mag_mean = violation_mag.mean()
 
+        # Random-pair edges priced by shortest-path distance on the visited grid. A trajectory edge
+        # never crosses a wall, so only pairs from different parts of the maze see the difference.
+        if self.grid is not None and self.config['grid_target']:
+            # Two-sided: fit V(s, g) to the discounted step count of the shortest path from s to g.
+            grid_dist = self.grid[self._grid_cell(obs[:, :2]), self._grid_cell(goals[:, :2])]
+            n = grid_dist * self.config['grid_steps_per_m']
+            gamma = self.config['discount']
+            target = -(1 - gamma ** n) / (1 - gamma) if self.config['gc_negative'] else gamma ** n
+            grid_residual = v_s - target
+            loss_grid = jnp.where(grid_dist < 1e4, jnp.square(grid_residual), 0.0).mean()
+        elif self.grid is not None:
+            w_r = jnp.roll(obs, 1, axis=0)
+            v_r_raw = self.network.select('high_value')(w_r, goals, params=grad_params)
+            v_r = jax.nn.sigmoid(v_r_raw) if self.config['value_loss_type'] == 'bce' else v_r_raw
+            grid_dist = self.grid[self._grid_cell(obs[:, :2]), self._grid_cell(w_r[:, :2])]
+            grid_residual = v_r - v_s + self.config['kappa_grid'] * grid_dist
+            loss_grid = jnp.square(jnp.minimum(0.0, grid_residual)).mean()
+        else:
+            grid_residual, grid_dist, loss_grid = jnp.zeros(()), jnp.zeros(()), 0.0
+
         tau = self.config['tightness_threshold']
         tight_mask = ((hjb_residual >= 0.0) & (hjb_residual < tau)).astype(jnp.float32)
         tight_frac = tight_mask.mean()
@@ -383,7 +495,8 @@ class SHARSAGeodesicAgent(flax.struct.PyTreeNode):
         contrib_tight = w_tight * loss_tight
         contrib_multi = w_multi * loss_multi
         contrib_metric = w_metric * loss_metric_reg
-        geo_loss = contrib_hjb + contrib_tight + contrib_multi + contrib_metric
+        contrib_grid = self.config['w_grid'] * loss_grid
+        geo_loss = contrib_hjb + contrib_tight + contrib_multi + contrib_metric + contrib_grid
 
         diag.update({
             'geo_loss': geo_loss,
@@ -399,6 +512,10 @@ class SHARSAGeodesicAgent(flax.struct.PyTreeNode):
             'contrib_smooth': 0.0,
             'multi_residual_mean': multi_residual.mean(),
             'multi_cost_mean': multi_cost.mean(),
+            'loss_grid': loss_grid,
+            'contrib_grid': contrib_grid,
+            'grid_violation_frac': (grid_residual < 0.0).astype(jnp.float32).mean(),
+            'grid_dist_mean': grid_dist.mean(),
         })
         return geo_loss, diag
 
@@ -523,7 +640,7 @@ class SHARSAGeodesicAgent(flax.struct.PyTreeNode):
         return actions
 
     @classmethod
-    def create(cls, seed, example_batch, config):
+    def create(cls, seed, example_batch, config, grid=None):
         rng = jax.random.PRNGKey(seed)
         rng, init_rng = jax.random.split(rng, 2)
 
@@ -576,7 +693,9 @@ class SHARSAGeodesicAgent(flax.struct.PyTreeNode):
 
         config['action_dim'] = action_dim
         config['goal_dim'] = goal_dim
-        return cls(rng, network=network, config=flax.core.FrozenDict(**config))
+        table, meta = grid if grid is not None else (None, None)
+        return cls(rng, network=network, config=flax.core.FrozenDict(**config),
+                   grid=None if table is None else jnp.asarray(table), grid_meta=meta)
 
 
 def get_config():
@@ -622,6 +741,13 @@ def get_config():
             w_tight=0.5,
             w_multi=0.5,
             w_metric=0.01,
+            # Shortest-path cost on the dataset's visited xy grid (main.py builds the table).
+            geo_grid=False,
+            grid_res=1.0,
+            kappa_grid=ml_collections.config_dict.placeholder(float),  # None: 2 * per-step V bound / median step
+            w_grid=1.0,
+            grid_target=False,  # True: squared loss to the shortest-path step count instead of a one-sided bound
+            grid_steps_per_m=ml_collections.config_dict.placeholder(float),  # None: 1 / median step
 
             # Physics-informed value regularization (paper Eq. 7). phy_w=0 leaves it inert.
             phy_w=0.0,

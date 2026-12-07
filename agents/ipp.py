@@ -82,6 +82,7 @@ class IPPValue(nn.Module):
     dijkstra_iters: int = 80
     ig_radius: int = 4
     ig_weight: float = 2.0
+    occ_unvisited: bool = False
 
     @nn.compact
     def __call__(self, observations, goals):
@@ -94,7 +95,7 @@ class IPPValue(nn.Module):
             goals = goals[None]
 
         res = (self.xmax - self.xmin) / float(self.grid_size)
-        occ = (blocked >= self.block_threshold) & (visited < 0.5)
+        occ = (visited < 0.5) if self.occ_unvisited else (blocked >= self.block_threshold) & (visited < 0.5)
         ig_grid = _info_gain_grid(visited, occ, self.ig_radius)
 
         s_xy = observations[:, :2]
@@ -249,6 +250,8 @@ class IPPAgent(flax.struct.PyTreeNode):
         visited = hv_params['visited']
         blocked = hv_params['blocked']
         occ = (blocked >= self.config['block_threshold']) & (visited < 0.5)
+        if self.config['occ_unvisited']:  # offline data: every cell the data never reaches is a wall
+            occ = visited < 0.5
 
         s_xy = observation[:2]
         g_xy = goal[:2]
@@ -343,6 +346,7 @@ class IPPAgent(flax.struct.PyTreeNode):
             dijkstra_iters=config['dijkstra_iters'],
             ig_radius=config['ig_radius'],
             ig_weight=config['ig_weight'],
+            occ_unvisited=config['occ_unvisited'],
         )
         low_actor_flow_def = ActorVectorField(
             hidden_dims=config['actor_hidden_dims'],
@@ -408,6 +412,7 @@ def get_config():
             subgoal_step_dist=1.0,
             ig_radius=4,
             ig_weight=2.0,
+            occ_unvisited=False,  # True: unvisited cells are walls (offline data with no contact signal)
         )
     )
     return config

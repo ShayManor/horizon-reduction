@@ -178,6 +178,36 @@ class ABGoals:
         self.idx = int(d['goal_idx'])
 
 
+def fence_velocity(x, y, yaw, vx, vy, path, radius, gain=1.0):
+    """Body (vx, vy) scaled down so the robot never moves away from `path` faster than gain * (radius - d).
+
+    `path` is an (N, 2) polyline and d the distance to its nearest point. Inside radius - v / gain the
+    command is unchanged; at d >= radius only motion that does not increase d is left. Scaling keeps
+    the direction, so the result stays inside the velocity limits. Returns (vx, vy, fenced).
+    """
+    path = np.asarray(path, dtype=np.float64).reshape(-1, 2)
+    p = np.array([x, y])
+    a, b = path[:-1], path[1:]
+    if len(path) == 1:
+        a = b = path
+    ab = b - a
+    t = np.clip(np.einsum('ij,ij->i', p - a, ab) / np.maximum(np.einsum('ij,ij->i', ab, ab), 1e-12), 0.0, 1.0)
+    nearest = a + t[:, None] * ab
+    dists = np.hypot(*(p - nearest).T)
+    i = int(np.argmin(dists))
+    d = dists[i]
+    if d < 1e-9:
+        return vx, vy, False
+    nx, ny = (p - nearest[i]) / d
+    c, s = math.cos(yaw), math.sin(yaw)
+    radial = (c * vx - s * vy) * nx + (s * vx + c * vy) * ny  # world-frame velocity along the outward normal
+    limit = max(0.0, gain * (radius - d))
+    if radial <= limit:
+        return vx, vy, False
+    k = limit / radial
+    return vx * k, vy * k, True
+
+
 def is_blocked(commanded_xy, measured_xy):
     """Collision proxy on the robot: a planar command above 0.2 m/s that moves the body under 0.05 m/s."""
     return math.hypot(*commanded_xy) > 0.2 and math.hypot(*measured_xy) < 0.05
@@ -190,6 +220,9 @@ def _is_intervention(exc):
     return any(k in name for k in ('Lease', 'Estop', 'EStop', 'NotPoweredOn'))
 
 
+TICK_RETRIES = 20  # control periods a failing tick is retried before the episode ends on it
+
+
 def _is_link_loss(exc):
     # The Jetson-Spot Ethernet dropping or unplugged: the SDK's retryable RPC errors (timeouts, unreachable,
     # connection reset) and the time sync that lapses with them. Matched through the MRO by name, as above.
@@ -197,7 +230,7 @@ def _is_link_loss(exc):
     return bool(names & {'RetryableRpcError', 'TimeSyncRequired', 'NoTimeSyncError'})
 
 
-def wait_for_link(hostname, steady_s=20.0, port=443, probe=None, sleep_fn=time.sleep, print_fn=print, poll=0.5,
+def wait_for_link(hostname, steady_s=2.0, port=443, probe=None, sleep_fn=time.sleep, print_fn=print, poll=0.5,
                   report_every=10.0):  # fmt: skip
     """Block until Spot's API port accepts a connection on every poll for `steady_s` seconds.
 
@@ -309,6 +342,7 @@ class MaplessSpotEnv(SpotMazeEnv):
         self.stuck_dist = stuck_dist
         self.jump_dist = jump_dist
         self.frame = frame
+        self.fence = None  # (path, radius) in the run frame: see `fence_velocity`
         # The reset pose plus `stuck_window` steps, so the window spans `stuck_window` intervals.
         self._recent = deque(maxlen=stuck_window + 1)
         self._last_state = None
@@ -370,17 +404,33 @@ class MaplessSpotEnv(SpotMazeEnv):
     def step(self, action):
         action = np.asarray(action, dtype=np.float32).reshape(ACTION_DIM)
         vx, vy, wz = self.client.scale_action(action)
+        fenced = False
+        if self.fence is not None:
+            s = self._last_state
+            vx, vy, fenced = fence_velocity(s['x'], s['y'], s['yaw'], vx, vy, *self.fence)
+            if fenced:  # the transition records what was executed, not what was asked for
+                action = np.asarray(self.client.unscale_velocity(vx, vy, wz), dtype=np.float32)
         dt, started, raw = self.control_period, time.time(), None
-        try:
-            self.client.send_velocity(vx, vy, wz)
-            dt, started = self._wait()
-            raw = self.client.get_state()
-        except Exception as exc:  # only lease, e-stop and link errors are caught
-            self.link_lost = _is_link_loss(exc)
-            if not (self.link_lost or _is_intervention(exc)):
-                raise
-            if self.link_lost:
-                print(f'link to Spot lost ({type(exc).__name__}): ending the episode to wait for it', flush=True)
+        # A dropped or late tick (link blip, command expired on arrival) is retried in place for up to
+        # TICK_RETRIES control periods. Only a failure that outlasts them ends the episode.
+        for attempt in range(TICK_RETRIES + 1):
+            try:
+                self.client.send_velocity(vx, vy, wz)
+                dt, started = self._wait()
+                raw = self.client.get_state()
+                break
+            except Exception as exc:  # only lease, e-stop, link and expired-command errors are caught
+                transient = _is_link_loss(exc) or 'Expired' in type(exc).__name__
+                if transient and attempt < TICK_RETRIES:
+                    print(f'tick failed ({type(exc).__name__}), retrying {attempt + 1}/{TICK_RETRIES}', flush=True)
+                    self._sleep(self.control_period)
+                    continue
+                self.link_lost = transient
+                if not (self.link_lost or _is_intervention(exc)):
+                    raise
+                if self.link_lost:
+                    print(f'link to Spot lost ({type(exc).__name__}): ending the episode to wait for it', flush=True)
+                break
         self.step_count += 1
 
         blocked, step_metres, jump = False, 0.0, False
@@ -421,6 +471,7 @@ class MaplessSpotEnv(SpotMazeEnv):
         info['dt'] = dt
         info['wall_time'] = started
         info['jump'] = jump
+        info['fenced'] = fenced
         reward = float(terminated) - 1.0
         return self._observation(state), reward, terminated, truncated, info
 
@@ -468,7 +519,19 @@ def make_spot_mapless_env(
             vel_limits=vel_limits,
             reverse_limit=reverse_limit,
         )
-        client.connect()
+        while True:
+            try:
+                client.connect()
+                break
+            except Exception as exc:  # noqa: BLE001 - only a dropped link is retried
+                if type(exc).__name__ == 'UnimplementedError':  # Spot still booting: auth is not up yet
+                    print('Spot is still booting: connecting again in 2 s', flush=True)
+                    time.sleep(2.0)
+                    continue
+                if not _is_link_loss(exc):
+                    raise
+                print(f'Spot unreachable ({type(exc).__name__}): reconnecting once the link is back', flush=True)
+                wait_for_link(robot_hostname)
         client.acquire()
         sleep_fn = time.sleep
 

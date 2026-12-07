@@ -166,7 +166,33 @@ class SpotClient:
                 if attempt == 9:
                     raise
                 time.sleep(2.0)
+        self._self_right_if_fallen()
         self._stand()
+
+    def _tilt_deg(self):
+        """Angle between the body's up axis and vertical, in degrees: about 0 upright, about 90 on its side."""
+        from bosdyn.client.frame_helpers import get_vision_tform_body
+
+        q = get_vision_tform_body(self.state_client.get_robot_state().kinematic_state.transforms_snapshot).rot
+        return math.degrees(math.acos(max(-1.0, min(1.0, 1.0 - 2.0 * (q.x * q.x + q.y * q.y)))))
+
+    def _self_right_if_fallen(self, tilt_limit_deg=30.0, timeout_s=30.0):
+        """Roll upright when power-on finds Spot tipped over (after a fall, or a battery swap); a stand cannot."""
+        from bosdyn.client.robot_command import RobotCommandBuilder
+
+        tilt = self._tilt_deg()
+        if tilt < tilt_limit_deg:
+            return
+        print(f'Spot is tipped over ({tilt:.0f} deg): self-righting. Stay clear.', flush=True)
+        self.command_client.robot_command(RobotCommandBuilder.selfright_command())
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            time.sleep(0.5)
+            tilt = self._tilt_deg()
+            if tilt < tilt_limit_deg:
+                time.sleep(2.0)  # let the roll settle before the stand
+                return
+        raise RuntimeError(f'self-right failed: still tilted {tilt:.0f} deg after {timeout_s:.0f} s; right it by hand')
 
     def _clear_keepalive_policies(self, max_age=10.0):
         """Remove keepalive policies left by dead clients that hold the motors off.
@@ -239,6 +265,7 @@ class SpotClient:
                     ) from exc
                 self.last_error = f'stand failed ({type(exc).__name__}), retrying {attempt + 1}'
                 time.sleep(1.0)
+                self._self_right_if_fallen()  # a stand that failed because Spot fell over needs the roll first
 
     def release(self):
         """Stop the robot, sit, and hand back the lease and e-stop."""

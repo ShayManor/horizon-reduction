@@ -17,6 +17,7 @@ stop_all() {
   trap - INT
   echo
   echo "Stopping Spot..."
+  [ -n "${FOLLOW:-}" ] && kill "$FOLLOW" 2>/dev/null  # the log follower, when one is running
   # SIGINT the runner's process group and give the arm 10 s to save, then remove the container.
   # Checkpoints are written every 1000 steps anyway, so a forced stop loses at most the last few.
   sudo docker exec "$NAME" python -c "
@@ -66,5 +67,9 @@ echo "Following the logs. Ctrl+C stops Spot; closing the terminal leaves it runn
 trap stop_all INT
 # An explicit list, as deploy/spot_session.py names them: -F waits for the arm logs that do not exist yet.
 LOGS="$ROOT/logs/runner.log"
-for ARM in phys sharsa dual geo ntfields ipp; do LOGS="$LOGS $ROOT/logs/$ARM.log"; done
-sudo docker exec "$NAME" sh -c "tail -n 5 -F $LOGS"
+for ARM in phys_grid phys sharsa dual geo ntfields ipp; do LOGS="$LOGS $ROOT/logs/$ARM.log"; done
+# Backgrounded and waited on: bash runs the INT trap only once a foreground command exits, and the
+# docker exec tail does not exit on Ctrl+C, whereas `wait` returns to the trap at once.
+sudo docker exec "$NAME" sh -c "tail -n 5 -F $LOGS" &
+FOLLOW=$!
+wait "$FOLLOW"
