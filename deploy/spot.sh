@@ -67,7 +67,7 @@ echo "Following the logs. Ctrl+C stops Spot; closing the terminal leaves it runn
 trap stop_all INT
 # An explicit list, as deploy/spot_session.py names them: -F waits for the arm logs that do not exist yet.
 LOGS="$ROOT/logs/runner.log"
-for ARM in phys_grid phys sharsa dual geo ntfields ipp; do LOGS="$LOGS $ROOT/logs/$ARM.log"; done
+for ARM in phys_grid phys ipp geo sharsa dual ntfields geo_grid; do LOGS="$LOGS $ROOT/logs/$ARM.log"; done
 # Backgrounded and waited on: bash runs the INT trap only once a foreground command exits, and the
 # docker exec tail does not exit on Ctrl+C, whereas `wait` returns to the trap at once.
 sudo docker exec "$NAME" sh -c "tail -n 5 -F $LOGS" &

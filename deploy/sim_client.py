@@ -44,6 +44,14 @@ class SimSpotClient(SpotClient):
         tracking_lag: First-order lag on the commanded velocity. 0 tracks instantly.
         start_noise: Standard deviation of the offset applied when resetting onto a waypoint.
         seed: Seeds the reset poses.
+        dynamics: The robot model `deploy/fit_sim_dynamics.py` fits to the robot's step logs. Given,
+            each body axis follows v = a * v + b * command + N(0, sigma) in place of `tracking_lag`,
+            and with `vel_frame='odom'` the reported (vx, vy) is the world velocity at a fixed random
+            rotation, which is what the robot reports. None keeps the noiseless lag model. Two
+            optional keys add effects the grid planner cannot see: `avoid_padding` (m) slows the
+            velocity component toward the nearest obstacle linearly to zero at contact, as Spot's
+            obstacle avoidance does, and `slow_zones`, a list of [xmin, ymin, xmax, ymax, factor] in
+            the seed frame, scales the velocity inside each box.
     """
 
     def __init__(
@@ -54,6 +62,7 @@ class SimSpotClient(SpotClient):
         tracking_lag=0.65,
         start_noise=0.15,
         seed=0,
+        dynamics=None,
         **kwargs,
     ):
         super().__init__(hostname='sim', **kwargs)
@@ -67,6 +76,13 @@ class SimSpotClient(SpotClient):
         self.tracking_lag = tracking_lag
         self.start_noise = start_noise
         self.rng = np.random.RandomState(seed)
+        self.dynamics = dynamics
+        self.odom_offset = self.rng.uniform(-math.pi, math.pi) if dynamics and dynamics.get('vel_frame') == 'odom' else 0.0
+        if dynamics and dynamics.get('avoid_padding'):
+            from scipy.ndimage import distance_transform_edt
+
+            self.clearance = distance_transform_edt(self.free) * self.res
+            self.clearance_grad = np.gradient(self.clearance, self.res)  # (d/drow = d/dy, d/dcol = d/dx)
 
         self.pose = [0.0, 0.0, 0.0]
         self.vel = [0.0, 0.0, 0.0]
@@ -195,7 +211,18 @@ class SimSpotClient(SpotClient):
         self._nav_target = None
         dt = self.control_period
         command = np.array([vx, vy, wz], dtype=float)
-        self.vel = list(self.tracking_lag * np.array(self.vel) + (1.0 - self.tracking_lag) * command)
+        if self.dynamics is None:
+            self.vel = list(self.tracking_lag * np.array(self.vel) + (1.0 - self.tracking_lag) * command)
+        else:
+            # the slowdown scales the motion, not the controller's state, so it never compounds; a reset
+            # elsewhere (stop, set_pose) replaces self.vel and so restarts the controller from it
+            ctrl = self._ctrl if getattr(self, '_vel_out', None) is self.vel else self.vel
+            self._ctrl = [
+                self.dynamics[k]['a'] * v + self.dynamics[k]['b'] * c + self.rng.normal(0.0, self.dynamics[k]['sigma'])
+                for k, v, c in zip(('vx', 'vy', 'wz'), ctrl, command)
+            ]
+            self.vel = self._vel_out = list(self._ctrl)
+            self._slow_down()
 
         x, y, yaw = self.pose
         cos_yaw, sin_yaw = math.cos(yaw), math.sin(yaw)
@@ -206,8 +233,35 @@ class SimSpotClient(SpotClient):
             self.vel[0] = self.vel[1] = 0.0
         else:
             x, y = next_x, next_y
+        if self.dynamics and self.dynamics.get('avoid_padding'):
+            from envs.spot_mapless import is_blocked  # avoidance stops short of contact: use the robot's own rule
+
+            self.blocked = self.blocked or is_blocked((vx, vy), self.vel[:2])
         yaw = (yaw + self.vel[2] * dt + math.pi) % (2.0 * math.pi) - math.pi
         self.pose = [x, y, yaw]
+
+    def _slow_down(self):
+        """Obstacle-avoidance slowdown and slow zones, applied to the body velocity in the world frame."""
+        padding, zones = self.dynamics.get('avoid_padding'), self.dynamics.get('slow_zones', [])
+        if not padding and not zones:
+            return
+        x, y, yaw = self.pose
+        c, s = math.cos(yaw), math.sin(yaw)
+        wx, wy = c * self.vel[0] - s * self.vel[1], s * self.vel[0] + c * self.vel[1]
+        if padding and self._is_free(x, y):
+            row, col = self._cell(x, y)
+            gy, gx = self.clearance_grad[0][row, col], self.clearance_grad[1][row, col]
+            norm = math.hypot(gx, gy)
+            if norm > 1e-6:
+                nx, ny = -gx / norm, -gy / norm  # toward the nearest obstacle
+                toward = wx * nx + wy * ny
+                if toward > 0:
+                    cut = (1.0 - min(self.clearance[row, col] / padding, 1.0)) * toward
+                    wx, wy = wx - cut * nx, wy - cut * ny
+        for xmin, ymin, xmax, ymax, factor in zones:
+            if xmin <= x <= xmax and ymin <= y <= ymax:
+                wx, wy = factor * wx, factor * wy
+        self.vel[0], self.vel[1] = c * wx + s * wy, -s * wx + c * wy
 
     def stop(self):
         self.vel = [0.0, 0.0, 0.0]
@@ -223,12 +277,16 @@ class SimSpotClient(SpotClient):
             key=lambda w: math.hypot(x - self.waypoint_xy[w][0], y - self.waypoint_xy[w][1]),
             default='',
         )
+        vx, vy = self.vel[0], self.vel[1]
+        if self.odom_offset:
+            heading = yaw + self.odom_offset
+            vx, vy = math.cos(heading) * self.vel[0] - math.sin(heading) * self.vel[1], math.sin(heading) * self.vel[0] + math.cos(heading) * self.vel[1]
         return dict(
             x=x,
             y=y,
             yaw=yaw,
-            vx=self.vel[0],
-            vy=self.vel[1],
+            vx=vx,
+            vy=vy,
             wz=self.vel[2],
             localization_waypoint=nearest,
             localization_age=0.0,

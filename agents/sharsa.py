@@ -232,7 +232,8 @@ class SHARSAAgent(flax.struct.PyTreeNode):
         # Skipped at trace time when w_fk = 0 to keep the pure baseline cheap.
         if self.config['w_fk'] > 0:
             fk_loss_val, fk_info = stochastic_fk_loss(
-                FKAgentProxy(self), make_fk_batch(batch, self.config['fk_speed_source']), grad_params, fk_rng
+                FKAgentProxy(self, batch['observations'] if self.config['fk_aniso'] else None),
+                make_fk_batch(batch, self.config['fk_speed_source'], self.config['fk_aniso']), grad_params, fk_rng
             )
             for k, v in fk_info.items():
                 info[f'fk/{k}'] = v
@@ -253,7 +254,10 @@ class SHARSAAgent(flax.struct.PyTreeNode):
             target = -(1 - gamma**n) / (1 - gamma) if self.config['gc_negative'] else gamma**n
             reachable = grid_dist < 1e4
             loss_grid = jnp.where(reachable, jnp.square(v - target), 0.0).mean()
-            grid_contrib = self.config['w_grid'] * loss_grid
+            w_grid = self.config['w_grid']
+            if self.config['grid_decay'] > 0:  # linear to 0.1 x w_grid over grid_decay updates, then held
+                w_grid = w_grid * jnp.maximum(0.1, 1.0 - self.network.step / self.config['grid_decay'])
+            grid_contrib = w_grid * loss_grid
             info['grid/loss_grid'] = loss_grid
             info['grid/grid_contrib'] = grid_contrib
             info['grid/reachable_frac'] = reachable.mean()
@@ -296,8 +300,9 @@ class SHARSAAgent(flax.struct.PyTreeNode):
         goals=None,
         seed=None,
         temperature=1.0,
+        walls=None,
     ):
-        """Sample actions from the actor."""
+        """Sample actions from the actor. `walls`: (G, G) bool grid from `wall_origin` at `grid_res`, for `wall_filter`."""
         high_seed, low_seed = jax.random.split(seed)
 
         # High-level: rejection sampling.
@@ -321,6 +326,29 @@ class SHARSAAgent(flax.struct.PyTreeNode):
 
         q = self.network.select('high_critic')(n_orig_observations, goals=n_goals, actions=n_subgoals).min(axis=0)
         subgoals = n_subgoals[jnp.argmax(q)]
+
+        if self.config['subgoal_ring'] > 0:
+            # Lookahead: xy candidates on rings of r/2 and r around the robot, scored V(s, w) + V(w, g),
+            # replace the flow samples. Needs xy goals (goal_dim=2), as on Spot.
+            ring = self.config['subgoal_ring']
+            angles = jnp.linspace(0.0, 2.0 * jnp.pi, 32, endpoint=False)
+            unit = jnp.stack([jnp.cos(angles), jnp.sin(angles)], -1)
+            offsets = jnp.concatenate([0.5 * ring * unit, ring * unit])
+            k, batch = offsets.shape[0], observations.shape[:-1]
+            cands = observations[..., :2] + offsets.reshape(k, *([1] * len(batch)), 2)
+            k_states = jnp.repeat(observations[None], k, axis=0)
+            k_cands = k_states.at[..., :2].set(cands)
+            k_goals = jnp.repeat(goals[None], k, axis=0)
+            score = self.network.select('high_value')(k_states, cands) + self.network.select('high_value')(k_cands, k_goals)
+            if walls is not None:  # drop candidates whose straight line from the robot crosses a known wall cell
+                frac = jnp.linspace(0.1, 1.0, 10).reshape(10, *([1] * (len(batch) + 2)))
+                pts = observations[..., :2] + frac * (cands - observations[..., :2])
+                idx = jnp.floor((pts - self.config['wall_origin']) / self.config['grid_res']).astype(jnp.int32)
+                inside = ((idx >= 0) & (idx < walls.shape[0])).all(-1)
+                hit = walls[jnp.clip(idx[..., 0], 0, walls.shape[0] - 1), jnp.clip(idx[..., 1], 0, walls.shape[1] - 1)]
+                score = jnp.where((hit & inside).any(0), score - 1e6, score)
+            best = jnp.argmax(score, axis=0)
+            subgoals = jnp.take_along_axis(cands, best[None, ..., None], axis=0)[0]
 
         # Low-level: behavioral cloning.
         actions = jax.random.normal(low_seed, (*observations.shape[:-1], self.config['action_dim']))
@@ -423,6 +451,9 @@ def get_config():
             flow_steps=10,  # Number of flow steps.
             freeze_low_actor=False,  # Zero the low-level actor loss, keeping a warm-started actor fixed.
             num_samples=32,  # Number of samples for the actor.
+            subgoal_ring=0.0,  # >0: pick the subgoal on rings of this radius (m) by V(s, w) + V(w, g).
+            wall_filter=False,  # With subgoal_ring: skip candidates behind cells the contact rule marked blocked.
+            wall_origin=-10.0,  # xy (m) of the wall grid's lower corner; main.py builds an 80 x 80 grid at grid_res
             # Dataset hyperparameters.
             dataset_class='HGCDataset',  # Dataset class name.
             subgoal_steps=25,  # Subgoal steps.
@@ -453,12 +484,16 @@ def get_config():
             enable_viscous_metric=True,
             use_metric_only=False,
             fk_speed_source='constant',  # 'constant' | 'observation' (Spot: measured body speed)
+            fk_aniso=False,  # Spot: sample FK neighbours in xy only, on a body-frame ellipse (forward sigma 1, lateral fk_lat)
+            fk_lat=1.0,  # lateral / forward noise ratio under fk_aniso
 
             # Shortest-path target on the visited grid (online only: main.py:train_online builds the grid).
             grid_target=False,
             w_grid=1.0,
             grid_res=0.25,  # cell size in metres
             grid_steps_per_m=ml_collections.config_dict.placeholder(float),  # None: control_hz / forward limit
+            grid_stuck_cost=0.0,  # metres added to grid edges per stuck episode ending in a cell (counts capped at 3)
+            grid_decay=0,  # >0: w_grid falls linearly to 0.1 x over this many updates
         )
     )
     return config

@@ -66,6 +66,8 @@ flags.DEFINE_enum('goal_rule', 'value', ['value', 'nearest'], 'Mapless: frontier
 flags.DEFINE_float('p_revisit', 0.3, 'Mapless: probability of a goal at a visited cell instead of the frontier.')
 flags.DEFINE_integer('stuck_window', 30, 'Mapless: steps over which the robot must move stuck_dist.')
 flags.DEFINE_float('stuck_dist', 0.15, 'Mapless: net displacement in metres under which an episode is stuck.')
+flags.DEFINE_string('sim_dynamics', None, 'Mapless sim: robot model json from deploy/fit_sim_dynamics.py.')
+flags.DEFINE_bool('sim_realtime', False, 'Mapless sim: wait out each control period, as on the robot.')
 flags.DEFINE_list('start_pose', None, 'Mapless sim only: seed-frame x,y,yaw. Defaults to spot_data/start_mark.json.')
 flags.DEFINE_string('warm_start_path', None, 'Mapless: run dir of a checkpoint to copy --warm_start_modules from.')
 flags.DEFINE_integer('warm_start_epoch', None, 'Mapless: step of the warm-start checkpoint.')
@@ -259,7 +261,7 @@ def train_online(config):
         online = OnlineMetrics(1.0 / FLAGS.control_hz)
         map_kwargs = dict(
             mapless=True, start_pose=start_pose, frame=frame, stuck_window=FLAGS.stuck_window,
-            stuck_dist=FLAGS.stuck_dist,
+            stuck_dist=FLAGS.stuck_dist, sim_dynamics=FLAGS.sim_dynamics, sim_realtime=FLAGS.sim_realtime,
         )
     else:
         assert not FLAGS.async_updates, '--async_updates needs --mapless'
@@ -316,6 +318,9 @@ def train_online(config):
         return online.summary(sampler.stats(), sampler.coverage())
 
     grid = None  # --agent.grid_target: shortest paths over the buffer's transitions, rebuilt at every save
+    stuck_xy = []  # --agent.grid_stuck_cost: where stuck episodes ended (this process only; not restored on resume)
+    # --agent.wall_filter: IPP's contact map, 80 x 80 cells from wall_origin. A wall is blocked and never visited.
+    wall_hits, wall_seen = np.zeros((80, 80), np.int32), np.zeros((80, 80), bool)
 
     def rebuild_grid():
         nonlocal grid
@@ -324,7 +329,7 @@ def train_online(config):
         with buffer_lock:
             xy = buffer['observations'][: buffer.size, :2].copy()
             next_xy = buffer['next_observations'][: buffer.size, :2].copy()
-        grid = build_transition_grid(xy, next_xy, config['grid_res'])  # one assignment: the learner sees old or new
+        grid = build_transition_grid(xy, next_xy, config['grid_res'], stuck_xy, config.get('grid_stuck_cost', 0.0))
         print(f'grid: {len(grid[0])} visited cells', flush=True)
 
     def sample_batch(idxs):
@@ -371,6 +376,8 @@ def train_online(config):
         if FLAGS.mapless:
             goal, outcome = last_info['goal'], last_info['outcome']
             sampler.report(goal, outcome, ep_blocked, warmup=buffer.size < FLAGS.warmup_steps, end_xy=robot_xy)
+            if outcome == 'stuck':
+                stuck_xy.append(robot_xy)
             online.on_episode(outcome)
             where = dict(goal_x=float(goal[0]), goal_y=float(goal[1]), outcome=outcome, metres=ep_metres)
         else:
@@ -409,6 +416,12 @@ def train_online(config):
             return
         if info.get('fenced'):  # the fence scaled the command down: store what was executed
             action = [info['action_x'], info['action_y'], info['action_w']]
+        if config.get('wall_filter'):
+            cell = lambda xy: tuple(np.clip(np.floor((np.asarray(xy) - config['wall_origin']) / config['grid_res']).astype(int), 0, 79))
+            wall_seen[cell(ob[:2])] = wall_seen[cell(next_ob[:2])] = True
+            u = np.array([[ob[2], -ob[3]], [ob[3], ob[2]]]) @ np.asarray(action[:2], float)  # body command to world
+            if info.get('blocked') and np.linalg.norm(u) > 0:  # IPP's rule: the cell one ahead of the command
+                wall_hits[cell(ob[:2] + config['grid_res'] * u / np.linalg.norm(u))] += 1
         with buffer_lock:
             buffer.add_transition(make_transition(ob, action, next_ob, terminal))
 
@@ -648,7 +661,8 @@ def train_online(config):
                 action, act_ms = walker(ob, explore_subgoal), None
             elif FLAGS.mapless:
                 act_start = time.perf_counter()
-                action = np.array(jax.block_until_ready(actor_fn(observations=ob, goals=goal)))
+                walls = dict(walls=(wall_hits > 0) & ~wall_seen) if config.get('wall_filter') else {}
+                action = np.array(jax.block_until_ready(actor_fn(observations=ob, goals=goal, **walls)))
                 # The process's first call includes XLA compile time, which is not per-decision latency.
                 act_ms = None if first_act else 1000 * (time.perf_counter() - act_start)
                 first_act = False

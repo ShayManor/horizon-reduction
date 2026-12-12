@@ -1,4 +1,5 @@
 """Mapless Spot pieces: the run frame, the frontier goal sampler and the reset-free env. No SDK."""
+import json
 import math
 import os
 import socket
@@ -488,6 +489,8 @@ def make_spot_mapless_env(
     stuck_window=30,
     stuck_dist=0.15,
     frame=None,
+    sim_dynamics=None,
+    sim_realtime=False,
 ):
     """Build the mapless env. No GraphNav map and no task list, on the robot or in the sim.
 
@@ -506,9 +509,11 @@ def make_spot_mapless_env(
             control_hz=control_hz,
             vel_limits=vel_limits,
             reverse_limit=reverse_limit,
+            dynamics=json.load(open(sim_dynamics)) if sim_dynamics else None,
         )
         client.set_pose(*start_pose)
-        sleep_fn = _no_sleep
+        # real time paces the env like the robot, so the learner gets the robot's updates per step
+        sleep_fn = time.sleep if sim_realtime else _no_sleep
     else:
         from deploy.spot_client import SpotClient
 

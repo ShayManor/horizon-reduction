@@ -13,10 +13,21 @@ import jax.numpy as jnp
 
 
 class _FKNetProxy:
-    def __init__(self, real_network):
+    def __init__(self, real_network, anchor=None, scales=None):
         self._real = real_network
+        self._anchor, self._scales = anchor, scales
 
     def select(self, name):
+        if name == 'value' and self._anchor is not None:
+            # Body-frame ellipse: the FK loss perturbs a 2-D z, mapped to xy as R(psi) diag(scales) z around the
+            # anchor observation (Spot layout: x, y, cos psi, sin psi, ...); heading and velocity stay fixed.
+            def _value(z, goals, **kw):
+                a = jnp.repeat(self._anchor, z.shape[0] // self._anchor.shape[0], axis=0)
+                d = z * self._scales
+                dx = a[:, 2] * d[:, 0] - a[:, 3] * d[:, 1]
+                dy = a[:, 3] * d[:, 0] + a[:, 2] * d[:, 1]
+                return self._real.select('high_value')(a.at[:, 0].add(dx).at[:, 1].add(dy), goals, **kw)
+            return _value
         if name == 'value':
             return self._real.select('high_value')
         if name == 'rep_value':
@@ -28,12 +39,13 @@ class _FKNetProxy:
 
 class FKAgentProxy:
     """Stand-in for `self` inside stochastic_fk_loss."""
-    def __init__(self, agent):
-        self.network = _FKNetProxy(agent.network)
+    def __init__(self, agent, anchor=None):
+        scales = jnp.array([1.0, agent.config.get('fk_lat', 1.0)])
+        self.network = _FKNetProxy(agent.network, anchor, scales)
         self.config = agent.config
 
 
-def make_fk_batch(batch, speed_source='constant'):
+def make_fk_batch(batch, speed_source='constant', aniso=False):
     """Build the small batch dict the FK loss reads.
 
     `speed` defaults to ones — no per-state speed in the dataset yet, so the
@@ -54,7 +66,7 @@ def make_fk_batch(batch, speed_source='constant'):
     else:
         raise ValueError(f"unknown fk_speed_source: {speed_source}")
     return {
-        'observations': obs,
+        'observations': jnp.zeros((obs.shape[0], 2), obs.dtype) if aniso else obs,  # aniso: z = 0 is the anchor
         'value_goals': batch['high_value_goals'],
         'speed': speed,
     }

@@ -1,4 +1,4 @@
-"""Guided one-command Spot session (spec section 11): tag, end, start, then the seven arms, detached.
+"""Guided one-command Spot session (spec section 11): tag, end, start, then the eight arms, detached.
 
 `python main.py` with no arguments runs `main()`; `python main.py --spot_sim` runs it against the sim.
 The session connects without the lease, so the operator drives with the tablet during setup. Poses
@@ -27,7 +27,7 @@ import numpy as np
 from envs.spot_mapless import RunFrame, _is_link_loss, wait_for_link
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ARMS = ('phys_grid', 'phys', 'sharsa', 'dual', 'geo', 'ntfields', 'ipp')
+ARMS = ('phys_grid', 'phys', 'ipp', 'geo', 'sharsa', 'dual', 'ntfields', 'geo_grid')
 ARM_FLAGS = {
     'sharsa': ['--agent=agents/sharsa.py'],
     'dual': [
@@ -45,6 +45,11 @@ ARM_FLAGS = {
     'geo': [
         '--agent=agents/sharsa_geodesic.py', '--agent.use_anisotropic=False', '--agent.w_geo=1.0',
         '--agent.kappa=16.7', '--agent.use_fk_loss=False', '--agent.basic_smoothing=False', '--agent.cost_dims=2',
+    ],
+    'geo_grid': [
+        '--agent=agents/sharsa_geodesic.py', '--agent.use_anisotropic=False', '--agent.w_geo=1.0',
+        '--agent.kappa=16.7', '--agent.use_fk_loss=False', '--agent.basic_smoothing=False', '--agent.cost_dims=2',
+        '--agent.grid_target=True', '--agent.grid_res=0.25',
     ],
     'ntfields': ['--agent=agents/ntfields.py'],
     'ipp': ['--agent=agents/ipp.py'],
@@ -500,7 +505,7 @@ def main(sim=False):
                     print(f'Spot unreachable ({type(exc).__name__}): waiting for the link, then connecting again')
                     wait_for_link(hostname)
 
-    print('Spot session: face the AprilTag, mark the END, mark the START, then the seven arms run on their own.')
+    print('Spot session: face the AprilTag, mark the END, mark the START, then the eight arms run on their own.')
     run_session(os.path.abspath(root), hostname, make_client, sim=sim, pretrain_fn=pretrain_walk)
 
 

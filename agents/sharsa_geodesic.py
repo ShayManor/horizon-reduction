@@ -52,7 +52,7 @@ def build_grid_distance(xy, next_xy, res):
     return table, (xmin, ymin, float(res), int(nx), int(ny)), step
 
 
-def build_transition_grid(xy, next_xy, res):
+def build_transition_grid(xy, next_xy, res, penalty_xy=(), penalty=0.0):
     """Shortest-path distance between visited xy cells, over edges the transitions themselves made.
 
     Two cells are joined only if a transition went from one to the other, so a path never crosses an obstacle
@@ -75,6 +75,13 @@ def build_transition_grid(xy, next_xy, res):
     pairs = np.unique(np.stack([index[a], index[b]], axis=1)[a != b], axis=0)  # duplicates would sum in the csr
     ca, cb = pairs[:, 0], pairs[:, 1]
     w = res * np.hypot(cells[ca] // ny - cells[cb] // ny, cells[ca] % ny - cells[cb] % ny)
+    if penalty and len(penalty_xy):  # each penalised cell costs `penalty` per count (cap 3) to pass through
+        p = np.asarray(penalty_xy, float)
+        px, py = np.floor((p[:, 0] - xmin) / res).astype(int), np.floor((p[:, 1] - ymin) / res).astype(int)
+        ok = (px >= 0) & (px < nx) & (py >= 0) & (py < ny)
+        rows = index[px[ok] * ny + py[ok]]
+        count = np.minimum(np.bincount(rows[rows >= 0], minlength=len(cells)), 3)
+        w = w + 0.5 * penalty * (count[ca] + count[cb])
     graph = coo_matrix((w, (ca, cb)), shape=(len(cells), len(cells))).tocsr()
     table = shortest_path(graph, directed=False)
     table = np.where(np.isfinite(table), table, 1e4).astype(np.float32)
@@ -393,9 +400,12 @@ class SHARSAGeodesicAgent(flax.struct.PyTreeNode):
 
         # Random-pair edges priced by shortest-path distance on the visited grid. A trajectory edge
         # never crosses a wall, so only pairs from different parts of the maze see the difference.
-        if self.grid is not None and self.config['grid_target']:
+        if self.config['grid_target'] and (self.grid is not None or 'high_value_grid_dist' in batch):
             # Two-sided: fit V(s, g) to the discounted step count of the shortest path from s to g.
-            grid_dist = self.grid[self._grid_cell(obs[:, :2]), self._grid_cell(goals[:, :2])]
+            if self.grid is not None:
+                grid_dist = self.grid[self._grid_cell(obs[:, :2]), self._grid_cell(goals[:, :2])]
+            else:  # online: main.py:train_online puts the path length over the buffer in the batch
+                grid_dist = batch['high_value_grid_dist']
             n = grid_dist * self.config['grid_steps_per_m']
             gamma = self.config['discount']
             target = -(1 - gamma ** n) / (1 - gamma) if self.config['gc_negative'] else gamma ** n
@@ -406,7 +416,14 @@ class SHARSAGeodesicAgent(flax.struct.PyTreeNode):
             v_r_raw = self.network.select('high_value')(w_r, goals, params=grad_params)
             v_r = jax.nn.sigmoid(v_r_raw) if self.config['value_loss_type'] == 'bce' else v_r_raw
             grid_dist = self.grid[self._grid_cell(obs[:, :2]), self._grid_cell(w_r[:, :2])]
-            grid_residual = v_r - v_s + self.config['kappa_grid'] * grid_dist
+            if self.config['grid_exact']:
+                # Discounted triangle inequality d(w, g) <= n + d(s, g): V(w) >= g^n V(s) - (1 - g^n) / (1 - g)
+                # under gc_negative, V(w) >= g^n V(s) otherwise. Unreachable pairs (n huge) are always satisfied.
+                gamma_n = self.config['discount'] ** (grid_dist * self.config['grid_steps_per_m'])
+                bound = gamma_n * v_s - ((1 - gamma_n) / (1 - self.config['discount']) if self.config['gc_negative'] else 0.0)
+                grid_residual = v_r - bound
+            else:
+                grid_residual = v_r - v_s + self.config['kappa_grid'] * grid_dist
             loss_grid = jnp.square(jnp.minimum(0.0, grid_residual)).mean()
         else:
             grid_residual, grid_dist, loss_grid = jnp.zeros(()), jnp.zeros(()), 0.0
@@ -748,6 +765,7 @@ def get_config():
             w_grid=1.0,
             grid_target=False,  # True: squared loss to the shortest-path step count instead of a one-sided bound
             grid_steps_per_m=ml_collections.config_dict.placeholder(float),  # None: 1 / median step
+            grid_exact=False,  # True: the one-sided bound in discounted form instead of kappa_grid * distance
 
             # Physics-informed value regularization (paper Eq. 7). phy_w=0 leaves it inert.
             phy_w=0.0,
